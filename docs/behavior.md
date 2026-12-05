@@ -99,7 +99,7 @@ Home Assistant can check a detected wake word itself (with the Voice support app
 - **Detection.** LVA starts the run at once and sends the last 1.5 s of audio before the detection, then the live audio. **No wake sound plays**, so the command can follow the wake word directly, and `--listen-during-wake-sound` has no effect. Music is **not** ducked yet. Peripherals get `wake_word_detected` and `listening` at once.
 - **Accepted.** Music is ducked to 50 %, and the run continues as usual (phases 2 to 5).
 - **Rejected.** LVA stops streaming and goes back to idle. Nothing is played, also not the pipeline ended sound. Version 2 peripherals get the state `wake_word_rejected`, immediately followed by `idle`; version 1 peripherals only get `idle`.
-- **No answer within 2 s.** LVA stops the run itself, logs a warning (`wake-word-verification-timeout`), sends `pipeline_error` to peripherals and goes idle 1 s later. Nothing is played. Wake words are not detected in that second.
+- **No answer within 2 s.** LVA stops the run itself, logs a warning (`wake-word-verification-timeout`) and sends `pipeline_error` to peripherals. It goes idle 1 s later; version 1 peripherals get `idle` then, version 2 peripherals get the state `idle` right after `pipeline_error`. Nothing is played. Wake words are not detected in that second.
 - **No audible feedback.** Without LEDs or other peripherals you hear nothing on a detection while verification is active, also not when the wake word is accepted, as on the Voice PE: a sound would play into the command. Turn *Wake word verification* off to keep the wake sound; LVA then starts runs as before.
 - **Audio before the detection.** LVA keeps it only while it may be needed: not while muted and not while a conversation runs. It starts empty afterwards, so a wake word said within 1.5 s after a conversation or after unmuting is sent with less audio before it. Each detection logs the size and the level (peak and RMS in dBFS) of the audio of both channels at debug level.
 - **Thresholds.** The sensitivity settings stay as they are. LVA does not lower them while verification is active (the Voice PE does).
@@ -402,7 +402,7 @@ The peripheral API is versioned. Choosing a version and what LVA does in each ve
 
 | Situation | Music |
 |-----------|-------|
-| Wake word detected / button starts listening | Ducked to 50 %. While Home Assistant verifies wake words: only once it accepts the wake word, not at all if it rejects it |
+| Wake word detected / button starts listening | Ducked to 50 %. While Home Assistant verifies wake words: only once it accepts the wake word, not at all if it rejects it or does not answer in time |
 | Listening, thinking, speaking | Stays ducked |
 | Conversation finished | Restored to 100 % of the set volume |
 | Follow-up question (continued conversation) | Stays ducked until the conversation ends |
