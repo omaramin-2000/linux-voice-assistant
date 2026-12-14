@@ -191,6 +191,7 @@
   let errorTimeout = null;
   let currentTimer = null;
   let previousState = null;
+  let apiVersion = 'v1';
 
   const feed    = document.getElementById('feed');
   const dot     = document.getElementById('dot');
@@ -212,7 +213,10 @@
   const ttsContext = document.getElementById('tts-context');
   const ttsText = document.getElementById('tts-text');
 
-  const STATES = ['wake_word_detected','listening','thinking','tts_speaking','muted','pipeline_error','timer_ringing','media_player_playing'];
+  const STATES = [
+    'wake_word','wake_word_detected','listening','speech_detected','thinking','tts','tts_speaking',
+    'announce','muted','pipeline_error','wake_word_rejected','timer_ringing','media_player_playing'
+  ];
 
   // LED Light entity registration constants
   const LIGHT_NAME = 'Web Console LEDs';
@@ -290,12 +294,18 @@
   }
 
   function sendStatus(status) {
-    ws.send(JSON.stringify({command: 'peripheral_status', data: {status: status}}));
+    const msg = apiVersion === 'v2'
+      ? {event: 'peripheral_status', data: {status: status}}
+      : {command: 'peripheral_status', data: {status: status}};
+    ws.send(JSON.stringify(msg));
     log('sent', '↑ peripheral_status', JSON.stringify({status: status}));
   }
 
   function connect() {
     const url = document.getElementById('url').value.trim();
+    apiVersion = /\/v2\/?$/.test(url) ? 'v2' : 'v1';
+    document.getElementById('volume-input').placeholder =
+      apiVersion === 'v2' ? '0–100' : '0.0–1.0';
     log('system', '→ connecting to ' + url);
     ws = new WebSocket(url);
 
@@ -307,31 +317,31 @@
       // connected, so LVA knows when everything is registered.
       sendStatus('started');
 
-      // Register the LED Light entity with LVA so HA can control it.
-      // LVA treats repeat registrations for the same object_id as a
-      // no-op, so it's safe to send this on every connect.
-      ws.send(JSON.stringify({
-        command: 'register_light',
-        data: {
+      if (apiVersion === 'v1') {
+        // Register the LED Light entity with LVA so HA can control it.
+        ws.send(JSON.stringify({
+          command: 'register_light',
+          data: {
+            name: LIGHT_NAME,
+            object_id: LIGHT_OBJECT_ID,
+            effects: [EFFECT_VOICE_ASSISTANT, EFFECT_LOOP, EFFECT_NONE],
+            supports_rgb: true,
+            supports_brightness: true,
+          },
+        }));
+        log('sent', '↑ register_light', JSON.stringify({
           name: LIGHT_NAME,
           object_id: LIGHT_OBJECT_ID,
-          effects: [EFFECT_VOICE_ASSISTANT, EFFECT_LOOP, EFFECT_NONE],
-          supports_rgb: true,
-          supports_brightness: true,
-        },
-      }));
-      log('sent', '↑ register_light', JSON.stringify({
-        name: LIGHT_NAME,
-        object_id: LIGHT_OBJECT_ID,
-        effects: [EFFECT_VOICE_ASSISTANT],
-      }));
-      
-      // Register the Button entity with LVA so HA can receive button events.
-      ws.send(JSON.stringify({command: 'register_button'}));
-      log('sent', '↑ register_button');
+          effects: [EFFECT_VOICE_ASSISTANT],
+        }));
 
-      ws.send(JSON.stringify({command: 'register_button_lock'}));
-      log('sent', '↑ register_button_lock');
+        // Register the Button entity with LVA so HA can receive button events.
+        ws.send(JSON.stringify({command: 'register_button'}));
+        log('sent', '↑ register_button');
+
+        ws.send(JSON.stringify({command: 'register_button_lock'}));
+        log('sent', '↑ register_button_lock');
+      }
 
       sendStatus('connected');
     };
@@ -357,6 +367,60 @@
       const data = msg.data;
 
       let dataStr = data ? JSON.stringify(data) : '';
+
+      if (ev === 'hello' && data && data.api_version) {
+        apiVersion = data.api_version === 'v2' ? 'v2' : 'v1';
+      }
+
+      if (apiVersion === 'v2') {
+        if (ev === 'lva_status' && data) {
+          metaLvaStatus.textContent = data.status;
+        } else if (ev === 'state' && data) {
+          setState(data.state);
+        } else if (ev === 'mute_status' && data) {
+          metaMuted.textContent = data.status === 'muted' ? 'yes' : 'no';
+        } else if (ev === 'volume_status' && data) {
+          metaVol.textContent = data.volume + '%';
+          volBar.style.width = data.volume + '%';
+        } else if (ev === 'timer_status' && data) {
+          if (data.status === 'idle') {
+            currentTimer = null;
+            clearInterval(timerInterval);
+            timerBox.classList.add('hidden');
+          } else if (data.status === 'ringing') {
+            timerName.textContent = 'ringing';
+            timerCountdown.textContent = '0:00';
+            timerBox.classList.remove('hidden');
+          }
+        } else if (ev === 'timer_remaining_time' && data) {
+          const seconds = data.seconds;
+          const m = Math.floor(seconds / 60);
+          const s = seconds % 60;
+          timerCountdown.textContent = m + ':' + s.toString().padStart(2, '0');
+        } else if (ev === 'timer_full_data_set' && data && data.timers && data.timers.length) {
+          const timer = data.timers[0];
+          currentTimer = {
+            id: timer.id,
+            name: timer.name,
+            seconds_left: timer.seconds_left,
+            ringing: timer.status === 'ringing'
+          };
+          if (!currentTimer.ringing) {
+            timerName.textContent = currentTimer.name || 'timer';
+            timerBox.classList.remove('hidden');
+          }
+        } else if (ev === 'media_player_status' && data) {
+          if (data.status === 'playing') {
+            setState('media_player_playing');
+          } else if (data.status === 'silent') {
+            setState('muted');
+          } else if (data.status === 'idle') {
+            setState('idle');
+          }
+        }
+        log('recv', ev, dataStr);
+        return;
+      }
 
       if (ev === 'snapshot') {
         metaVol.textContent   = data.volume !== undefined ? (data.volume * 100).toFixed(0) + '%' : '—';
@@ -456,14 +520,39 @@
       log('err-item', '✗ not connected — connect first');
       return;
     }
-    if (buttonsLocked) {
+    if (apiVersion === 'v1' && buttonsLocked) {
       log('err-item', '✗ button controls locked — ignoring ' + command);
       return;
-    }    
-    const msg = { command };
-    if (data) msg.data = data;
+    }
+    let sentCommand = command;
+    let sentData = data;
+    if (apiVersion === 'v2') {
+      const v2Commands = {
+        start_listening: 'listening_start',
+        stop_pipeline: 'listening_stop',
+        stop_timer_ringing: 'timer_stop',
+        mute_mic: 'muted_on',
+        unmute_mic: 'muted_off',
+        set_volume: 'volume_set',
+        button_single_press: 'button_pressed',
+        button_double_press: 'button_pressed',
+        button_triple_press: 'button_pressed',
+        button_long_press: 'button_pressed'
+      };
+      sentCommand = v2Commands[command] || command;
+      if (command.startsWith('button_')) {
+        const press = command.replace('button_', '').replace('_press', '');
+        sentData = {press: press};
+      }
+      if (command === 'pause_media_player' || command === 'resume_media_player' || command === 'stop_media_player') {
+        log('err-item', '✗ ' + command + ' is not available in API v2');
+        return;
+      }
+    }
+    const msg = {command: sentCommand};
+    if (sentData) msg.data = sentData;
     ws.send(JSON.stringify(msg));
-    log('sent', '↑ ' + command, data ? JSON.stringify(data) : '');
+    log('sent', '↑ ' + sentCommand, sentData ? JSON.stringify(sentData) : '');
   }
 
   function sendSetVolume() {
@@ -471,11 +560,15 @@
     const volume = parseFloat(volumeInput.value);
 
     if (isNaN(volume)) {
-      log('err-item', '✗ invalid volume — enter 0.0–1.0');
+      log('err-item', apiVersion === 'v2'
+        ? '✗ invalid volume — enter 0–100'
+        : '✗ invalid volume — enter 0.0–1.0');
       return;
     }
 
-    const clamped = Math.max(0.0, Math.min(1.0, volume));
+    const clamped = apiVersion === 'v2'
+      ? Math.max(0, Math.min(100, Math.round(volume)))
+      : Math.max(0.0, Math.min(1.0, volume));
     send('set_volume', { volume: clamped });
     volumeInput.value = '';  // Clear after sending
   }
