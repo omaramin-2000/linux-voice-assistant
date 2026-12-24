@@ -41,6 +41,7 @@ from aioesphomeapi.model import (
 from google.protobuf import message
 
 from .api_server import APIServer
+from .ducking import Ducking
 from .mpv_player import MpvMediaPlayer
 from .player.system_volume import SystemVolume, apply_volume
 from .sendspin.player import SendspinPlayer, SendspinStatus
@@ -49,12 +50,6 @@ from .util import call_all
 SENDSPIN_URI_PREFIX = "sendspin://"
 # Seconds after LVA set the volume or stopped the Sendspin player in which its reported status is not taken over
 _SENDSPIN_GUARD_SECONDS = 2.0
-# Seconds after the last ducking in which the lowered group volume may still be reported (the stream or group is restored a moment later)
-_SENDSPIN_DUCK_SETTLE_SECONDS = 2.0
-# Seconds after the ducking in which a volume that LVA had during it, reported again by the group, is stale and not a change of the user
-_SENDSPIN_STALE_SECONDS = 8.0
-# Percent by which the reported group volume may differ from the ducked volume (rounding in LVA, in the sound server and in the player)
-_SENDSPIN_DUCK_ROUNDING_PERCENT = 1
 
 SUPPORTED_MEDIA_PLAYER_FEATURES = (
     MediaPlayerEntityFeature.PLAY
@@ -89,6 +84,7 @@ class MediaPlayerEntity(ESPHomeEntity):
         music_player: MpvMediaPlayer,
         announce_player: MpvMediaPlayer,
         alarm_player: MpvMediaPlayer,
+        ducking: Ducking,
         initial_volume: float = 1.0,
         on_volume_changed: Optional[Callable[[float], None]] = None,
         sendspin_player: Optional[SendspinPlayer] = None,
@@ -106,16 +102,13 @@ class MediaPlayerEntity(ESPHomeEntity):
         self.music_player = music_player
         self.announce_player = announce_player
         self.alarm_player = alarm_player
+        self._ducking = ducking
         self.sendspin_player = sendspin_player
         self.system_volume = system_volume
         self._sendspin_state = "idle"
         self._sendspin_volume_guard_until = 0.0
         self._sendspin_ignore_until = 0.0
-        self._sendspin_ducking_until = 0.0
-        self._sendspin_episode_volumes: List[int] = []
         self._announcing = False
-        self._ducked_music = False
-        self._ducked_sendspin = False
         self._on_volume_changed = on_volume_changed
         self.apply_volume_from_state(initial_volume)
         self._log = logging.getLogger(f"{self.__class__.__name__}[{self.key}]")
@@ -200,8 +193,6 @@ class MediaPlayerEntity(ESPHomeEntity):
 
         With a system volume (``--enable-volume-hardware-sync 1``) nothing is sent to the Sendspin player, see :meth:`_syncs_sendspin_volume`.
         """
-        if self.sendspin_player is not None and self.sendspin_player.is_ducking:
-            self._remember_episode_volume(int(round(self.volume * 100)))
         self._apply_volume(volume, persist=True)
         if hasattr(self.server, "state") and getattr(self.server, "state", None) is not None:
             self._log.debug("Persisting volume to preferences")
@@ -384,14 +375,8 @@ class MediaPlayerEntity(ESPHomeEntity):
         :return: The callback, extended to restore the volume and the state when the announcement is over.
         """
         self._announcing = True
-        self._ducked_music = self.music_player.is_playing and not self.music_player.is_paused
         self._log.debug("Announcement starts (music playing: %s, paused: %s, Sendspin: %s)", self.music_player.is_playing, self.music_player.is_paused, self._sendspin_state)
-        if self._ducked_music:
-            self.music_player.duck(owner="media_announcement")
-        self.alarm_player.duck(owner="media_announcement")
-        if self.sendspin_player is not None:
-            self.sendspin_player.duck(owner="media_announcement")
-            self._ducked_sendspin = True
+        self._ducking.duck(owner="media_announcement")
 
         return lambda: call_all(self._announcement_finished, done_callback)
 
@@ -400,14 +385,8 @@ class MediaPlayerEntity(ESPHomeEntity):
             return
 
         self._announcing = False
-        self._log.debug("Announcement over, restoring (ducked music: %s, ducked Sendspin: %s)", self._ducked_music, self._ducked_sendspin)
-        if self._ducked_music:
-            self._ducked_music = False
-            self.music_player.unduck(owner="media_announcement")
-        self.alarm_player.unduck(owner="media_announcement")
-        if self._ducked_sendspin and self.sendspin_player is not None:
-            self._ducked_sendspin = False
-            self.sendspin_player.unduck(owner="media_announcement")
+        self._log.debug("Announcement over, ending its ducking")
+        self._ducking.unduck(owner="media_announcement")
 
         if self.music_player.is_paused:
             new_state = MediaPlayerState.PAUSED
@@ -490,21 +469,13 @@ class MediaPlayerEntity(ESPHomeEntity):
 
     def _sync_volume_from_sendspin(self, status: SendspinStatus) -> bool:
         """
-        Take over the group volume and mute of the Sendspin player, also while the player is paused or stopped and while LVA ducks it (the assistant speaks, a timer rings),
-        like a volume set on the ESPHome player. The music stays ducked at its share of the new volume (LVA's own music through its players, the Sendspin player through
-        :meth:`SendspinPlayer.set_volume`) and is restored to it when ducking ends. While LVA lowers the group volume, the lowered volume that the ducking itself causes is not a change and is skipped. Skipped shortly after LVA set the volume.
-        Not called with a system volume, see :meth:`_syncs_sendspin_volume`.
+        Take over the group volume and mute of the Sendspin player. Also taken over while the player is paused or stopped. Skipped while LVA ducks it (in every duck mode) and shortly after LVA set it. Not called with a system volume, see :meth:`_syncs_sendspin_volume`.
         :param status: Status of the Sendspin player.
         :return: True if the entity changed.
         """
         player = self.sendspin_player
-        now = time.monotonic()
-        if player is None or now < self._sendspin_volume_guard_until:
+        if player is None or self._ducking.is_sendspin_ducking or time.monotonic() < self._sendspin_volume_guard_until:
             return False
-
-        lowered = player.lowers_volume
-        if lowered:
-            self._sendspin_ducking_until = now + _SENDSPIN_DUCK_SETTLE_SECONDS
 
         changed = False
         if status.muted != self.muted:
@@ -512,61 +483,14 @@ class MediaPlayerEntity(ESPHomeEntity):
             self._set_muted(status.muted, forward=False)
             changed = True
 
-        current = int(round(self.volume * 100))
-        ducking = lowered or now < self._sendspin_ducking_until
-        if ducking:
-            self._remember_episode_volume(current)
-        elif now >= self._sendspin_ducking_until + _SENDSPIN_STALE_SECONDS:
-            self._sendspin_episode_volumes.clear()
+        if status.volume is not None and not self.muted and status.volume != int(round(self.volume * 100)):
+            self._log.debug("Taking over group volume %d from Sendspin (was %d)", status.volume, int(round(self.volume * 100)))
+            self._apply_volume(status.volume / 100, persist=True)
+            if hasattr(self.server, "state") and getattr(self.server, "state", None) is not None:
+                self.server.state.persist_volume(self.volume)
+            changed = True
 
-        if status.volume is None or self.muted or status.volume == current:
-            return changed
-
-        if ducking and self._is_ducked_volume(status.volume, current, player.duck_factor):
-            return changed
-
-        if self._is_stale_volume(status.volume, current, player.duck_factor):
-            # A synchronized group can report a volume of before the last change for a while, or lag behind the stream: LVA keeps its volume and sets it again
-            self._log.debug("Ignoring group volume %d from Sendspin, a volume of before the last change (now %d, ducked: %s), setting %d again", status.volume, current, lowered, current)
-            self._sendspin_volume_guard_until = now + _SENDSPIN_GUARD_SECONDS
-            player.set_volume(current)
-            return changed
-
-        self._log.debug("Taking over group volume %d from Sendspin (was %d, ducked: %s)", status.volume, current, lowered)
-        if ducking:
-            self._remember_episode_volume(current)
-        self._apply_volume(status.volume / 100, persist=True)
-        if hasattr(self.server, "state") and getattr(self.server, "state", None) is not None:
-            self.server.state.persist_volume(self.volume)
-        if lowered:
-            # The Sendspin player stays ducked at its share of the new volume, and the new volume is what is restored when ducking ends
-            player.set_volume(status.volume)
-
-        return True
-
-    def _remember_episode_volume(self, percent: int) -> None:
-        """Remember a volume that LVA had while it ducked the Sendspin player, to tell a stale report of it from a change of the user."""
-        if percent not in self._sendspin_episode_volumes:
-            self._sendspin_episode_volumes.append(percent)
-
-    def _is_stale_volume(self, volume: int, current: int, factor: float) -> bool:
-        """
-        Whether a group volume is one that LVA had during the ducking before its current volume, or the ducked share of it.
-        :param volume: Group volume 0-100 reported by the Sendspin player.
-        :param current: Current volume 0-100 of the entity.
-        :param factor: Fraction of the volume that ducking leaves, 0.0 to 1.0.
-        """
-        return any(volume == before or self._is_ducked_volume(volume, before, factor) for before in self._sendspin_episode_volumes if before != current)
-
-    @staticmethod
-    def _is_ducked_volume(volume: int, real_volume: int, factor: float) -> bool:
-        """
-        Whether a group volume is what LVA's ducking makes of the real volume.
-        :param volume: Group volume 0-100 reported by the Sendspin player.
-        :param real_volume: Volume 0-100 of the entity before ducking.
-        :param factor: Fraction of the volume that ducking leaves, 0.0 to 1.0.
-        """
-        return abs(volume - int(round(real_volume * factor))) <= _SENDSPIN_DUCK_ROUNDING_PERCENT
+        return changed
 
 
 # -----------------------------------------------------------------------------
@@ -759,7 +683,7 @@ class TimerRingingSwitchEntity(ESPHomeEntity):
 
 
 class VoicePipelineSelectEntity(ESPHomeEntity):
-    """Select "Voice pipeline": which voice pipeline LVA uses (Standard, Second-verification, Incubator), see ``pipeline/choice.py``."""
+    """Select "Voice pipeline": which voice pipeline LVA uses (Standard, Second-verification), see ``pipeline/choice.py``."""
 
     def __init__(
         self,
@@ -1106,6 +1030,68 @@ class StopWordSensitivityNumberEntity(ESPHomeEntity):
             yield NumberStateResponse(key=self.key, state=self.value)
 
 
+class DuckVolumeReductionNumberEntity(ESPHomeEntity):
+    """Number *Duck volume reduction*: by how many percent ducking lowers the music and the alarm, see ``ducking.py``."""
+
+    def __init__(
+        self,
+        server: APIServer,
+        key: int,
+        name: str,
+        object_id: str,
+        get_value: Callable[[], int],
+        set_value: Callable[[float], None],
+    ) -> None:
+        """
+        :param server: The connection to Home Assistant.
+        :param key: Key of the entity.
+        :param name: Name shown in Home Assistant.
+        :param object_id: Object id of the entity.
+        :param get_value: Returns the reduction in effect, in percent.
+        :param set_value: Sets and stores a reduction chosen in Home Assistant, in percent.
+        """
+        ESPHomeEntity.__init__(self, server)
+        self.key = key
+        self.name = name
+        self.object_id = object_id
+        self._get_value = get_value
+        self._set_value = set_value
+        self.value = get_value()
+        self._log = logging.getLogger(f"{self.__class__.__name__}[{self.key}]")
+
+    def update_get_value(self, get_value: Callable[[], int]) -> None:
+        self._get_value = get_value
+
+    def update_set_value(self, set_value: Callable[[float], None]) -> None:
+        self._set_value = set_value
+
+    def sync_with_state(self) -> None:
+        self.value = self._get_value()
+
+    def handle_message(self, msg: message.Message) -> Iterable[message.Message]:
+        if isinstance(msg, NumberCommandRequest) and (msg.key == self.key):
+            self._log.debug("Duck volume reduction changed in Home Assistant: %s %% => %s %%", self.value, msg.state)
+            self._set_value(float(msg.state))
+            self.sync_with_state()
+            yield NumberStateResponse(key=self.key, state=float(self.value))
+        elif isinstance(msg, ListEntitiesRequest):
+            yield ListEntitiesNumberResponse(
+                object_id=self.object_id,
+                key=self.key,
+                name=self.name,
+                entity_category=EntityCategory.CONFIG,
+                icon="mdi:volume-low",
+                min_value=0.0,
+                max_value=100.0,
+                step=1.0,
+                unit_of_measurement="%",
+                mode=NumberMode.SLIDER,
+            )
+        elif isinstance(msg, SubscribeHomeAssistantStatesRequest):
+            self.sync_with_state()
+            yield NumberStateResponse(key=self.key, state=float(self.value))
+
+
 class LEDLightEntity(ESPHomeEntity):
     """RGB Light entity for peripheral LEDs.
 
@@ -1346,6 +1332,7 @@ __all__ = [
     "WakeWord1SensitivityNumberEntity",
     "WakeWord2SensitivityNumberEntity",
     "StopWordSensitivityNumberEntity",
+    "DuckVolumeReductionNumberEntity",
     # Old class names for backward compatibility
     "WakeWordSensitivityNumberEntity",
     "SecondWakeWordSensitivityNumberEntity",
